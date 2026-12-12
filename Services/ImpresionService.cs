@@ -62,6 +62,14 @@ namespace PuntoVenta.Services
                 ObtenerImpresora(), datos, "Constancia " + constancia.Comprobante);
         }
 
+        public void ImprimirBytes(byte[] datos, string titulo)
+        {
+            if (datos == null || datos.Length == 0)
+                throw new ArgumentException("No hay datos ESC/POS para imprimir.", nameof(datos));
+
+            ImpresoraRaw.Enviar(ObtenerImpresora(), datos, titulo);
+        }
+
         /// <summary>
         /// Nombres que delatan una térmica de tickets.
         ///

@@ -16,7 +16,11 @@ namespace PuntoVenta.Perifericos.Host
     internal sealed class PinpadBridgeClient
     {
         private const int MaximoMensajeBytes = 128 * 1024;
+        private const int IntentosRespuesta = 3;
         private static readonly TimeSpan IntervaloLatido = TimeSpan.FromSeconds(20);
+        private static readonly object CandadoLog = new object();
+        private static readonly string RutaLog =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bridge.log");
 
         private readonly Uri _url;
         private readonly string _codigoTerminal;
@@ -128,6 +132,29 @@ namespace PuntoVenta.Perifericos.Host
                    string.Equals(v, "sí", StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// Bitácora del canal junto al ejecutable. La tarea programada lanza el
+        /// host sin ventana, así que la consola de este cliente no la lee nadie:
+        /// sin este archivo un fallo del bridge es invisible en la caja.
+        /// </summary>
+        private static void Registrar(string linea)
+        {
+            try
+            {
+                lock (CandadoLog)
+                {
+                    File.AppendAllText(
+                        RutaLog,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff ") + linea +
+                        Environment.NewLine);
+                }
+            }
+            catch
+            {
+                // La bitácora jamás debe tumbar el canal.
+            }
+        }
+
         // .NET Framework 4.8 no expone ClientWebSocketOptions.RemoteCertificateValidationCallback,
         // así que el override es de proceso. Se limita al host del bridge configurado para que el
         // resto de conexiones TLS del proceso conserve la validación normal.
@@ -150,6 +177,8 @@ namespace PuntoVenta.Perifericos.Host
 
         public async Task EjecutarAsync(CancellationToken cancelar)
         {
+            Registrar("INICIO canal " + _url.GetLeftPart(UriPartial.Path) +
+                      " terminal=" + _codigoTerminal);
             if (EsHttp)
                 await EjecutarHttpAsync(cancelar).ConfigureAwait(false);
             else
@@ -205,8 +234,10 @@ namespace PuntoVenta.Perifericos.Host
                 }
                 catch (Exception ex)
                 {
+                    string motivo = DescribirFallo(ex);
                     Console.Error.WriteLine(
-                        "Bridge desconectado para " + _codigoTerminal + ": " + DescribirFallo(ex));
+                        "Bridge desconectado para " + _codigoTerminal + ": " + motivo);
+                    Registrar("CANAL caído terminal=" + _codigoTerminal + ": " + motivo);
                 }
 
                 if (cancelar.IsCancellationRequested) return;
@@ -243,12 +274,19 @@ namespace PuntoVenta.Perifericos.Host
                     Console.WriteLine(
                         "Bridge conectado para el terminal " + _codigoTerminal +
                         " (HTTP de larga encuesta).");
+                    Registrar(
+                        "SESIÓN abierta terminal=" + _codigoTerminal +
+                        " conexion=" + conexionId +
+                        " espera=" + _esperaSegundos.ToString("0.#", CultureInfo.InvariantCulture) +
+                        "s latido=" + _intervaloLatidoSegundos.ToString("0.#", CultureInfo.InvariantCulture) + "s");
 
                     while (!cancelar.IsCancellationRequested)
                     {
                         Dictionary<string, object> orden = await EsperarOrdenAsync(
                             conexionId, cancelar).ConfigureAwait(false);
                         if (orden == null) continue;
+                        Registrar("ORDEN recibida id=" + ValorDe(orden, "id") +
+                                  " operacion=" + ValorDe(orden, "operacion"));
                         await EjecutarYResponderAsync(conexionId, orden, cancelar)
                             .ConfigureAwait(false);
                     }
@@ -259,9 +297,10 @@ namespace PuntoVenta.Perifericos.Host
                 }
                 catch (Exception ex)
                 {
+                    string motivo = DescribirFallo(ex);
                     Console.Error.WriteLine(
-                        "Bridge desconectado para " + _codigoTerminal + ": " +
-                        DescribirFallo(ex));
+                        "Bridge desconectado para " + _codigoTerminal + ": " + motivo);
+                    Registrar("CANAL caído terminal=" + _codigoTerminal + ": " + motivo);
                 }
                 finally
                 {
@@ -349,6 +388,7 @@ namespace PuntoVenta.Perifericos.Host
             if (!orden.TryGetValue("id", out id))
                 throw new InvalidOperationException("La orden no tiene identificador.");
 
+            DateTime inicio = DateTime.UtcNow;
             Dictionary<string, object> resultado = null;
             string error = null;
             // El pinpad puede tardar dos minutos: sin este latido el lease vencería
@@ -388,9 +428,102 @@ namespace PuntoVenta.Perifericos.Host
             if (error != null) respuesta.Add("error", error);
             else respuesta.Add("resultado", resultado);
 
-            await PeticionAsync(
-                "POST", _httpRespuesta, _json.Serialize(respuesta), 30, cancelar)
-                .ConfigureAwait(false);
+            Registrar(
+                "ORDEN terminada id=" + Convert.ToString(id, CultureInfo.InvariantCulture) +
+                " en " + (DateTime.UtcNow - inicio).TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) +
+                "s " + (error != null ? "con error: " + error : "con resultado"));
+
+            // Una sola oportunidad no basta: si este POST se pierde, la caja ya
+            // cobró y el backend se queda esperando hasta vencer el plazo.
+            await EntregarRespuestaAsync(
+                Convert.ToString(id, CultureInfo.InvariantCulture),
+                _json.Serialize(respuesta),
+                cancelar).ConfigureAwait(false);
+        }
+
+        private async Task EntregarRespuestaAsync(
+            string id, string cuerpo, CancellationToken cancelar)
+        {
+            for (int intento = 1; ; intento++)
+            {
+                try
+                {
+                    await PeticionAsync("POST", _httpRespuesta, cuerpo, 30, cancelar)
+                        .ConfigureAwait(false);
+                    Registrar("RESPUESTA entregada id=" + id +
+                              (intento > 1 ? " en el intento " + intento : ""));
+                    return;
+                }
+                catch (OperationCanceledException) when (cancelar.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    int? codigo = CodigoDeEstado(ex);
+                    string motivo = DescribirFallo(ex);
+                    bool ultimo = intento >= IntentosRespuesta;
+                    Registrar("RESPUESTA id=" + id + " intento " + intento + "/" +
+                              IntentosRespuesta + " falló: " + motivo +
+                              (ultimo || !EsReintentable(ex, codigo)
+                                  ? " — se abandona la entrega"
+                                  : " — se reintenta"));
+                    if (ultimo || !EsReintentable(ex, codigo))
+                    {
+                        Registrar("RESPUESTA id=" + id + " abandonada: " +
+                                  cuerpo.Length + " caracteres" +
+                                  (TieneEscapesDeControl(cuerpo)
+                                      ? ", con caracteres de control escapados (el remoto no " +
+                                        "puede guardarlos en jsonb)"
+                                      : string.Empty) +
+                                  ". La orden quedó sin acuse: revise el Pinpad antes de reintentar.");
+                        throw;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(2 * intento), cancelar)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// El JSON serializado trae los caracteres de control escapados, así que
+        /// se buscan como texto. PostgreSQL rechaza \u0000 en una columna jsonb
+        /// ("secuencia de escape Unicode no soportado") y esa era la razón de que
+        /// el remoto no recibiera la respuesta de un cobro ya aprobado.
+        /// </summary>
+        private static bool TieneEscapesDeControl(string cuerpo)
+        {
+            return cuerpo != null &&
+                   cuerpo.IndexOf("\\u000", StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>
+        /// Código HTTP del fallo, si el servidor llegó a contestar. No cierra la
+        /// respuesta: <see cref="DescribirFallo"/> la lee y la libera después.
+        /// </summary>
+        private static int? CodigoDeEstado(Exception ex)
+        {
+            for (Exception actual = ex; actual != null; actual = actual.InnerException)
+            {
+                var web = actual as WebException;
+                var respuesta = web == null ? null : web.Response as HttpWebResponse;
+                if (respuesta == null) continue;
+                return (int)respuesta.StatusCode;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Reintentar solo tiene sentido si el mensaje pudo no haber llegado:
+        /// un 4xx es una respuesta del servidor y repetirla da lo mismo.
+        /// </summary>
+        private static bool EsReintentable(Exception ex, int? codigoHttp)
+        {
+            if (ex is TimeoutException) return true;
+            var web = ex as WebException;
+            if (web == null) return false;
+            if (codigoHttp == null) return web.Status != WebExceptionStatus.ProtocolError;
+            return codigoHttp >= 500 || codigoHttp == 408 || codigoHttp == 429;
         }
 
         private async Task LatirAsync(string conexionId, CancellationToken cancelar)
@@ -407,8 +540,9 @@ namespace PuntoVenta.Perifericos.Host
                 }
                 catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
-                    Console.Error.WriteLine(
-                        "No se pudo renovar el lease del Bridge: " + DescribirFallo(ex));
+                    string motivo = DescribirFallo(ex);
+                    Console.Error.WriteLine("No se pudo renovar el lease del Bridge: " + motivo);
+                    Registrar("LATIDO falló: " + motivo);
                 }
             }
         }
@@ -451,7 +585,8 @@ namespace PuntoVenta.Perifericos.Host
                 byte[] bytes = Encoding.UTF8.GetBytes(cuerpo);
                 peticion.ContentType = "application/json";
                 peticion.ContentLength = bytes.Length;
-                using (Stream flujo = await peticion.GetRequestStreamAsync()
+                using (Stream flujo = await ConPlazo(
+                    peticion.GetRequestStreamAsync(), peticion, timeoutSegundos, cancelar)
                     .ConfigureAwait(false))
                 {
                     await flujo.WriteAsync(bytes, 0, bytes.Length, cancelar)
@@ -459,16 +594,50 @@ namespace PuntoVenta.Perifericos.Host
                 }
             }
 
-            using (var respuesta = (HttpWebResponse)await peticion.GetResponseAsync()
+            using (var respuesta = (HttpWebResponse)await ConPlazo(
+                peticion.GetResponseAsync(), peticion, timeoutSegundos, cancelar)
                 .ConfigureAwait(false))
             {
                 Stream cuerpoRespuesta = respuesta.GetResponseStream();
                 if (cuerpoRespuesta == null) return string.Empty;
                 using (var lector = new StreamReader(cuerpoRespuesta, Encoding.UTF8))
                 {
-                    return await lector.ReadToEndAsync().ConfigureAwait(false);
+                    return await ConPlazo(
+                        lector.ReadToEndAsync(), peticion, timeoutSegundos, cancelar)
+                        .ConfigureAwait(false);
                 }
             }
+        }
+
+        /// <summary>
+        /// Espera una tarea del canal con plazo real. <c>HttpWebRequest.Timeout</c>
+        /// no se aplica a las llamadas asíncronas, así que sin este plazo una
+        /// petición colgada dejaría al agente sin volver a preguntar por órdenes,
+        /// sin un solo error a la vista.
+        /// </summary>
+        private static async Task<T> ConPlazo<T>(
+            Task<T> tarea, HttpWebRequest peticion, int timeoutSegundos,
+            CancellationToken cancelar)
+        {
+            Task vencimiento = Task.Delay(timeoutSegundos * 1000, cancelar);
+            if (await Task.WhenAny(tarea, vencimiento).ConfigureAwait(false) != tarea)
+            {
+                peticion.Abort();
+                try
+                {
+                    // El socket abortado falla enseguida; se absorbe para no dejar
+                    // una excepción sin observar.
+                    await tarea.ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
+                cancelar.ThrowIfCancellationRequested();
+                throw new TimeoutException(
+                    "Sin respuesta del bridge en " + timeoutSegundos + " s (" +
+                    peticion.RequestUri + ").");
+            }
+            return await tarea.ConfigureAwait(false);
         }
 
         private static double LeerNumero(
@@ -506,7 +675,9 @@ namespace PuntoVenta.Perifericos.Host
 
                 int codigo = (int)respuesta.StatusCode;
                 string detalle = "HTTP " + codigo + " " + respuesta.StatusDescription;
+                string cuerpo = LeerCuerpoDeError(respuesta);
                 respuesta.Dispose();
+                if (cuerpo.Length > 0) detalle += " → " + cuerpo;
                 if (codigo == 401 || codigo == 403)
                     return detalle + " (el servidor rechazó al agente: revise bridge-token.txt;"
                         + " con http:// remoto el backend exige PERIFERICOS_BRIDGE_HTTP_INSEGURO"
@@ -520,6 +691,38 @@ namespace PuntoVenta.Perifericos.Host
                 return detalle;
             }
             return ex.Message;
+        }
+
+        /// <summary>
+        /// El servidor explica en el cuerpo por qué rechazó el mensaje ("la
+        /// respuesta llegó para una orden que no fue enviada", "el lease del
+        /// agente ya no es nuestro"). Quedarse con el código deja un 409 mudo.
+        /// </summary>
+        private static string LeerCuerpoDeError(HttpWebResponse respuesta)
+        {
+            try
+            {
+                Stream flujo = respuesta.GetResponseStream();
+                if (flujo == null) return string.Empty;
+                using (var lector = new StreamReader(flujo, Encoding.UTF8))
+                {
+                    string texto = lector.ReadToEnd()
+                        .Replace("\r", " ").Replace("\n", " ").Trim();
+                    return texto.Length > 300 ? texto.Substring(0, 300) + "…" : texto;
+                }
+            }
+            catch (Exception)
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string ValorDe(Dictionary<string, object> datos, string clave)
+        {
+            object valor;
+            return datos != null && datos.TryGetValue(clave, out valor)
+                ? Convert.ToString(valor, CultureInfo.InvariantCulture)
+                : string.Empty;
         }
 
         private async Task RecibirOrdenesAsync(

@@ -31,8 +31,10 @@ namespace PuntoVenta.Perifericos.Host
         private const string RutaAnulacion = "/api/v1/pinpad/anular";
         private const string RutaPruebaPinpad = "/api/v1/pinpad/probar";
         private const string RutaParametrosTms = "/api/v1/pinpad/parametros";
+        private const string RutaComponentes = "/api/v1/pinpad/componentes";
         private const string RutaActualizarTms = "/api/v1/pinpad/actualizar-tms";
         private const string RutaInicializar = "/api/v1/pinpad/inicializar";
+        private const string RutaCierre = "/api/v1/pinpad/cierre";
         private const string RutaComprobante = "/api/v1/impresion/comprobante";
         private const string RutaGaveta = "/api/v1/impresion/gaveta";
         private const string RutaEstado = "/api/v1/impresion/estado";
@@ -41,10 +43,9 @@ namespace PuntoVenta.Perifericos.Host
         private const int MaximoCobroBytes = 4096;
 
         /// <summary>
-        /// El comprobante trae la venta, el emisor, el contexto y los pagos.
-        /// 64 KB es holgado para eso y sigue siendo un techo.
+        /// El reporte de cierre lleva ESC/POS en Base64 además del comprobante.
         /// </summary>
-        private const int MaximoComprobanteBytes = 64 * 1024;
+        private const int MaximoComprobanteBytes = 128 * 1024;
 
         /// <summary>Gaveta y estado no llevan cuerpo, pero se tolera uno mínimo.</summary>
         private const int MaximoCuerpoCortoBytes = 1024;
@@ -58,8 +59,16 @@ namespace PuntoVenta.Perifericos.Host
         private readonly Dictionary<Guid, CobroEnCache> _cobros = new Dictionary<Guid, CobroEnCache>();
         private readonly Dictionary<Guid, AnulacionEnCache> _anulaciones =
             new Dictionary<Guid, AnulacionEnCache>();
+        private readonly Dictionary<Guid, CierreEnCache> _cierres =
+            new Dictionary<Guid, CierreEnCache>();
         private readonly Dictionary<Guid, ImpresionEnCache> _impresiones =
             new Dictionary<Guid, ImpresionEnCache>();
+
+        /// <summary>
+        /// Trabajo de pareo del PCL que corre en paralelo al arranque del host.
+        /// Mientras no termine, las rutas del pinpad esperan aquí en vez de fallar.
+        /// </summary>
+        private Task<bool> _arranquePinpad = Task.FromResult(true);
 
         public PerifericosHttpHost(string token)
         {
@@ -69,9 +78,51 @@ namespace PuntoVenta.Perifericos.Host
             _listener.Prefixes.Add(Prefijo);
         }
 
+        private CierreEnCache ObtenerOCrearCierre(Guid clave, string cajaTurnoId)
+        {
+            lock (_candado)
+            {
+                DateTimeOffset ahora = DateTimeOffset.UtcNow;
+                PurgarVencidas(ahora);
+
+                CierreEnCache existente;
+                if (_cierres.TryGetValue(clave, out existente))
+                    return existente;
+
+                var creado = new CierreEnCache
+                {
+                    CajaTurnoId = cajaTurnoId,
+                    CreadoUtc = ahora,
+                    Resultado = _pinpad.CierreAsync(),
+                };
+                _cierres.Add(clave, creado);
+                return creado;
+            }
+        }
+
+        /// <summary>
+        /// Enlaza el pareo del PCL para que las rutas del pinpad lo esperen.
+        /// Se enlaza aparte porque el puerto debe abrirse antes: el instalador
+        /// sólo concede 40 segundos y la sesión con el equipo puede tardar más.
+        /// </summary>
+        public void EnlazarArranque(Task<bool> arranquePinpad)
+        {
+            if (arranquePinpad != null) _arranquePinpad = arranquePinpad;
+        }
+
+        /// <summary>Abre el puerto. Idempotente.</summary>
+        public void Iniciar()
+        {
+            lock (_candado)
+            {
+                if (_listener.IsListening) return;
+                _listener.Start();
+            }
+        }
+
         public async Task EjecutarAsync()
         {
-            _listener.Start();
+            Iniciar();
             while (_listener.IsListening)
             {
                 HttpListenerContext contexto = await _listener.GetContextAsync().ConfigureAwait(false);
@@ -113,6 +164,11 @@ namespace PuntoVenta.Perifericos.Host
                     return;
                 }
 
+                // El pareo del PCL arranca junto con el host, no antes: el 5005
+                // ya está escuchando cuando esta espera empieza.
+                if (DependeDelPinpad(contexto.Request.Url.AbsolutePath))
+                    await EsperarPinpadAsync().ConfigureAwait(false);
+
                 switch (contexto.Request.Url.AbsolutePath)
                 {
                     case RutaCobro:
@@ -127,11 +183,17 @@ namespace PuntoVenta.Perifericos.Host
                     case RutaParametrosTms:
                         await AtenderParametrosTmsAsync(contexto);
                         return;
+                    case RutaComponentes:
+                        await AtenderComponentesAsync(contexto);
+                        return;
                     case RutaActualizarTms:
                         await AtenderActualizarTmsAsync(contexto);
                         return;
                     case RutaInicializar:
                         await AtenderInicializarAsync(contexto);
+                        return;
+                    case RutaCierre:
+                        await AtenderCierreAsync(contexto);
                         return;
                     case RutaComprobante:
                         await AtenderComprobanteAsync(contexto);
@@ -166,6 +228,43 @@ namespace PuntoVenta.Perifericos.Host
             }
         }
 
+        /// <summary>Rutas que necesitan la sesión PCL ya pareada para responder.</summary>
+        private static bool DependeDelPinpad(string ruta)
+        {
+            switch (ruta)
+            {
+                case RutaCobro:
+                case RutaAnulacion:
+                case RutaPruebaPinpad:
+                case RutaParametrosTms:
+                case RutaComponentes:
+                case RutaActualizarTms:
+                case RutaInicializar:
+                case RutaCierre:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Espera a que termine el pareo del PCL. Si falló, no se propaga: la
+        /// operación sigue y devuelve el error real del equipo, que es más útil
+        /// que "el servicio no arrancó".
+        /// </summary>
+        private async Task EsperarPinpadAsync()
+        {
+            if (_arranquePinpad.IsCompleted) return;
+            try
+            {
+                await _arranquePinpad.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("El pareo del PCL falló al esperarlo: " + ex.Message);
+            }
+        }
+
         /// <summary>Qué se le dice al backend cuando falla algo que no es del equipo.</summary>
         private static string MensajeDeFallo(string ruta)
         {
@@ -177,8 +276,12 @@ namespace PuntoVenta.Perifericos.Host
                     return "No se pudo abrir la gaveta.";
                 case RutaEstado:
                     return "No se pudo consultar la impresora.";
+                case RutaComponentes:
+                    return "No se pudo leer la lista de componentes del pinpad.";
                 case RutaAnulacion:
                     return "Falló la anulación local del cobro en el pinpad.";
+                case RutaCierre:
+                    return "Falló el cierre del lote en el pinpad.";
                 default:
                     return "Falló la operación local del pinpad.";
             }
@@ -218,6 +321,28 @@ namespace PuntoVenta.Perifericos.Host
         }
 
         /// <summary>
+        /// Inventario de software del terminal (263 componentes en el LAN30BA de
+        /// la caja 01). Sólo lectura, pero puede tardar: la DLL escribe un
+        /// fichero en disco antes de devolver nada, así que no es un ping.
+        /// </summary>
+        private async Task AtenderComponentesAsync(HttpListenerContext contexto)
+        {
+            if (!CuerpoDentroDelLimite(contexto, MaximoCuerpoCortoBytes))
+            {
+                await ResponderAsync(
+                    contexto, 413, Error("El cuerpo de la solicitud excede el tamaño permitido."));
+                return;
+            }
+
+            Dictionary<string, object> datos = _pinpad.ConsultarComponentes();
+
+            // 503 y no 500: el equipo existe y está sano, lo que no está listo es
+            // el canal (desconectado u ocupado con un cobro). El backend reintenta.
+            bool ok = datos.ContainsKey("ok") && (bool)datos["ok"];
+            await ResponderAsync(contexto, ok ? 200 : 503, datos);
+        }
+
+        /// <summary>
         /// Fuerza una descarga TMS en el terminal. Es una escritura: mientras el
         /// equipo actualiza no se puede cobrar.
         /// </summary>
@@ -244,6 +369,33 @@ namespace PuntoVenta.Perifericos.Host
             CobroTarjetaResultado resultado = await _pinpad.InicializarAsync().ConfigureAwait(false);
             Dictionary<string, object> datos = ConvertirResultado(resultado);
             datos["operacion"] = 38;
+            datos["respuesta_recibida"] = !string.IsNullOrEmpty(resultado.RespuestaCruda);
+
+            await ResponderAsync(contexto, 200, datos);
+        }
+
+        /// <summary>
+        /// Cierre de lote del terminal (operación 15). Es una escritura sobre el
+        /// equipo: deja el lote cerrado y reportado, y desde ese momento las
+        /// ventas de ese lote ya no se pueden anular en el pinpad —la devolución
+        /// se gestiona con Niubiz—, así que corresponde al cierre del día y no a
+        /// una operación de venta.
+        ///
+        /// Como la inicialización, no trae voucher: el veredicto está en
+        /// <c>estado_resultado</c> (0 = salió bien), no en <c>codigo_respuesta</c>.
+        /// </summary>
+        private async Task AtenderCierreAsync(HttpListenerContext contexto)
+        {
+            if (!CuerpoDentroDelLimite(contexto, MaximoCuerpoCortoBytes))
+            {
+                await ResponderAsync(
+                    contexto, 413, Error("El cuerpo de la solicitud excede el tamaño permitido."));
+                return;
+            }
+
+            CobroTarjetaResultado resultado = await _pinpad.CierreAsync().ConfigureAwait(false);
+            Dictionary<string, object> datos = ConvertirResultado(resultado);
+            datos["operacion"] = 15;
             datos["respuesta_recibida"] = !string.IsNullOrEmpty(resultado.RespuestaCruda);
 
             await ResponderAsync(contexto, 200, datos);
@@ -339,6 +491,10 @@ namespace PuntoVenta.Perifericos.Host
         internal async Task<Dictionary<string, object>> EjecutarOrdenBridgeAsync(
             Dictionary<string, object> orden)
         {
+            // El agente Bridge puede estar conectado antes que el PCL: una orden
+            // que llegue durante el pareo espera aquí en vez de chocar con él.
+            await EsperarPinpadAsync().ConfigureAwait(false);
+
             object idValor;
             object operacionValor;
             if (!orden.TryGetValue("id", out idValor) ||
@@ -416,6 +572,46 @@ namespace PuntoVenta.Perifericos.Host
                         { "mensaje_error", resultado.MensajeError },
                     };
 
+                case "cierre":
+                case "cuadre":
+                    resultado = await _pinpad.CierreAsync().ConfigureAwait(false);
+                    Dictionary<string, object> cierre = ConvertirResultado(resultado);
+                    cierre["operacion"] = 15;
+                    cierre["respuesta_recibida"] = !string.IsNullOrEmpty(resultado.RespuestaCruda);
+                    return cierre;
+
+                case "cierre_lote":
+                    object procesadorValor;
+                    if (!orden.TryGetValue("procesador", out procesadorValor) ||
+                        !string.Equals(
+                            Convert.ToString(procesadorValor, CultureInfo.InvariantCulture),
+                            "NIUBIZ",
+                            StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException(
+                            "El procesador del cierre de lote debe ser NIUBIZ.");
+                    object turnoValor;
+                    if (!orden.TryGetValue("caja_turno_id", out turnoValor) ||
+                        string.IsNullOrWhiteSpace(
+                            Convert.ToString(turnoValor, CultureInfo.InvariantCulture)))
+                        throw new InvalidOperationException(
+                            "El cierre de lote no identifica el turno de caja.");
+
+                    string turnoId = Convert.ToString(
+                        turnoValor, CultureInfo.InvariantCulture);
+                    CierreEnCache cierreLote = ObtenerOCrearCierre(clave, turnoId);
+                    if (!string.Equals(
+                        cierreLote.CajaTurnoId, turnoId, StringComparison.Ordinal))
+                        throw new InvalidOperationException(
+                            "La clave de idempotencia ya se utilizó para otro turno.");
+                    resultado = await cierreLote.Resultado.ConfigureAwait(false);
+                    Dictionary<string, object> respuestaCierre = ConvertirResultado(resultado);
+                    respuestaCierre["operacion"] = "cierre_lote";
+                    respuestaCierre["respuesta_recibida"] =
+                        !string.IsNullOrEmpty(resultado.RespuestaCruda);
+                    respuestaCierre["voucher_cierre"] = null;
+                    respuestaCierre["datos_oficiales_disponibles"] = false;
+                    return respuestaCierre;
+
                 case "imprimir":
                     return await ImprimirDesdeBridgeAsync(clave, orden).ConfigureAwait(false);
 
@@ -459,7 +655,8 @@ namespace PuntoVenta.Perifericos.Host
                 string impresora = ImpresionService.Impresora();
                 impresion = ObtenerOCrearImpresion(
                     clave, impresora, trabajo,
-                    solicitud.emisor.AModelo(), solicitud.contexto.AModelo(),
+                    solicitud.emisor == null ? null : solicitud.emisor.AModelo(),
+                    solicitud.contexto == null ? null : solicitud.contexto.AModelo(),
                     solicitud.copia, out impresoAhora);
             }
 
@@ -645,9 +842,9 @@ namespace PuntoVenta.Perifericos.Host
                 return;
             }
 
-            // Se valida con el propio predicado del modelo en vez de repetir la
-            // regla acá: el ticket sin RUC o sin razón social no es un ticket.
-            EmisorImpresion emisor = solicitud.emisor.AModelo();
+            EmisorImpresion emisor = solicitud.emisor == null
+                ? null
+                : solicitud.emisor.AModelo();
 
             ImpresionEnCache impresion;
             bool impresoAhora = false;
@@ -658,7 +855,9 @@ namespace PuntoVenta.Perifericos.Host
                 // hay ninguna, la clave no se gasta y el reintento con el mismo
                 // UUID vuelve a intentar de verdad.
                 string impresora = ImpresionService.Impresora();
-                ContextoImpresion contextoImpresion = solicitud.contexto.AModelo();
+                ContextoImpresion contextoImpresion = solicitud.contexto == null
+                    ? null
+                    : solicitud.contexto.AModelo();
 
                 impresion = ObtenerOCrearImpresion(
                     clave, impresora, trabajo, emisor, contextoImpresion, solicitud.copia,
@@ -838,6 +1037,23 @@ namespace PuntoVenta.Perifericos.Host
 
             if (solicitud == null)
                 return "El cuerpo JSON no es válido.";
+            if (solicitud.reporte_cierre_lote != null)
+            {
+                if (!string.Equals(
+                    solicitud.documento,
+                    "CIERRE_LOTE_PINPAD",
+                    StringComparison.Ordinal))
+                    return "El tipo de documento del reporte de cierre no es válido.";
+                if (string.IsNullOrWhiteSpace(solicitud.reporte_cierre_lote.escpos_base64) ||
+                    solicitud.reporte_cierre_lote.escpos_base64.Length > 128 * 1024)
+                    return "El reporte ESC/POS del cierre de lote excede el tamaño permitido.";
+                byte[] reporte = solicitud.reporte_cierre_lote.ABytes();
+                if (reporte == null || reporte.Length == 0 || reporte.Length > 96 * 1024)
+                    return "El reporte ESC/POS del cierre de lote está vacío o es inválido.";
+                trabajo = TrabajoDeImpresion.DeReporte(
+                    solicitud.reporte_cierre_lote.id, reporte);
+                return null;
+            }
             if (solicitud.emisor == null || solicitud.contexto == null)
                 return "Se requieren 'emisor' y 'contexto'.";
             if (!solicitud.emisor.AModelo().PuedeEmitir())
@@ -975,6 +1191,16 @@ namespace PuntoVenta.Perifericos.Host
                 _anulaciones.Remove(vencida);
 
             vencidas.Clear();
+            foreach (KeyValuePair<Guid, CierreEnCache> par in _cierres)
+            {
+                if (par.Value.Resultado.IsCompleted &&
+                    ahora - par.Value.CreadoUtc >= VidaClaveIdempotencia)
+                    vencidas.Add(par.Key);
+            }
+            foreach (Guid vencida in vencidas)
+                _cierres.Remove(vencida);
+
+            vencidas.Clear();
             foreach (KeyValuePair<Guid, ImpresionEnCache> par in _impresiones)
             {
                 if (par.Value.Resultado.IsCompleted &&
@@ -1098,6 +1324,13 @@ namespace PuntoVenta.Perifericos.Host
             public Task<CobroTarjetaResultado> Resultado { get; set; }
         }
 
+        private sealed class CierreEnCache
+        {
+            public string CajaTurnoId { get; set; }
+            public DateTimeOffset CreadoUtc { get; set; }
+            public Task<CobroTarjetaResultado> Resultado { get; set; }
+        }
+
         /// <summary>
         /// Una anulación ya pedida, guardada por su clave para poder responder lo
         /// mismo si el backend reintenta. <see cref="Referencia"/> se escribe una
@@ -1149,6 +1382,9 @@ namespace PuntoVenta.Perifericos.Host
         {
             private TrabajoDeImpresion() { }
 
+            public byte[] ReporteBytes { get; private set; }
+            public string ReporteId { get; private set; }
+
             /// <summary>Nulo cuando el papel es una constancia.</summary>
             public ComprobanteImpresion Venta { get; private set; }
 
@@ -1166,6 +1402,7 @@ namespace PuntoVenta.Perifericos.Host
             {
                 get
                 {
+                    if (ReporteBytes != null) return ReporteId ?? string.Empty;
                     if (Constancia != null) return Constancia.Comprobante ?? string.Empty;
                     return Venta != null ? Venta.SerieNumero ?? string.Empty : string.Empty;
                 }
@@ -1180,6 +1417,7 @@ namespace PuntoVenta.Perifericos.Host
             {
                 get
                 {
+                    if (ReporteBytes != null) return "CIERRE_LOTE_PINPAD";
                     return Constancia != null
                         ? ImpresionComprobanteRequest.DocumentoConstanciaAnulacion
                         : "VENTA";
@@ -1196,11 +1434,18 @@ namespace PuntoVenta.Perifericos.Host
                 return new TrabajoDeImpresion { Constancia = constancia };
             }
 
+            public static TrabajoDeImpresion DeReporte(string id, byte[] bytes)
+            {
+                return new TrabajoDeImpresion { ReporteId = id, ReporteBytes = bytes };
+            }
+
             public void Imprimir(
                 string impresora, EmisorImpresion emisor, ContextoImpresion contexto, bool copia)
             {
                 var servicio = new ImpresionService(impresora);
-                if (Constancia != null)
+                if (ReporteBytes != null)
+                    servicio.ImprimirBytes(ReporteBytes, "Cierre de lote " + ReporteId);
+                else if (Constancia != null)
                     servicio.ImprimirConstancia(Constancia, emisor, contexto, copia);
                 else
                     servicio.Imprimir(Venta, emisor, contexto, copia);

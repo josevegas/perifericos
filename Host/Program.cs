@@ -64,21 +64,39 @@ namespace PuntoVenta.Perifericos.Host
 
             try
             {
-                // Completa el arranque y pareo PCL antes de aceptar solicitudes,
-                // para que la primera prueba/cobro no compita con la inicialización.
-                bool pinpadListo = PinpadService.AsegurarServicioEnSegundoPlano()
-                    .GetAwaiter().GetResult();
-                if (!pinpadListo)
-                    Console.Error.WriteLine("El canal PCL no está listo; revise pinpad.log.");
-
                 var host = new PerifericosHttpHost(token);
+
+                // El 5005 se abre ANTES de parear el PCL. La sesión con el
+                // terminal puede tardar más de un minuto y el instalador sólo
+                // espera 40 segundos: si se pareaba primero, el puerto no
+                // aparecía a tiempo y la instalación se reportaba como fallida
+                // aunque el servicio estuviera sano.
+                host.Iniciar();
+                Console.WriteLine("Servicio de periféricos escuchando en http://127.0.0.1:5005/");
+
+                // Las rutas del pinpad esperan este pareo; impresión y estado
+                // responden de inmediato.
+                Task<bool> arranquePinpad = PinpadService.AsegurarServicioEnSegundoPlano();
+                host.EnlazarArranque(arranquePinpad);
+                if (!arranquePinpad.IsCompleted)
+                {
+                    _ = arranquePinpad.ContinueWith(
+                        tarea =>
+                        {
+                            if (tarea.Status != TaskStatus.RanToCompletion || !tarea.Result)
+                                Console.Error.WriteLine(
+                                    "El canal PCL no está listo; revise pinpad.log.");
+                        },
+                        TaskContinuationOptions.ExecuteSynchronously);
+                }
+
                 PinpadBridgeClient bridge = PinpadBridgeClient.DesdeEntorno(host);
                 if (bridge != null)
                 {
                     Console.WriteLine("Iniciando conexión saliente del agente Bridge...");
                     Task.Run(() => bridge.EjecutarAsync(CancellationToken.None));
                 }
-                Console.WriteLine("Servicio de periféricos escuchando en http://127.0.0.1:5005/");
+
                 host.EjecutarAsync().GetAwaiter().GetResult();
             }
             catch (Exception ex)

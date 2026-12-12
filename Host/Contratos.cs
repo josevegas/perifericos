@@ -79,6 +79,9 @@ namespace PuntoVenta.Perifericos.Host
         /// </summary>
         public ElectronicoRequest electronico { get; set; }
 
+        /// <summary>Reporte ESC/POS prearmado del cierre de lote Niubiz.</summary>
+        public ReporteCierreLoteRequest reporte_cierre_lote { get; set; }
+
         /// <summary>
         /// Marca el ticket como copia. Va en falso por omisión: la primera
         /// impresión es el original y sólo un reintento deliberado del operador
@@ -455,6 +458,29 @@ namespace PuntoVenta.Perifericos.Host
         {
             return new ContextoImpresion(
                 cajero, turno_numero, nro_serie_maquina, codigo_terminal);
+        }
+    }
+
+    /// <summary>Bytes ESC/POS del reporte, codificados en Base64.</summary>
+    public sealed class ReporteCierreLoteRequest
+    {
+        public string id { get; set; }
+        public string escpos_base64 { get; set; }
+
+        public byte[] ABytes()
+        {
+            if (string.IsNullOrWhiteSpace(id) ||
+                string.IsNullOrWhiteSpace(escpos_base64))
+                return null;
+
+            try
+            {
+                return System.Convert.FromBase64String(escpos_base64);
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
         }
     }
 }

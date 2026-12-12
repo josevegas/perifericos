@@ -152,6 +152,33 @@ namespace PuntoVenta.Infrastructure.Pinpad
         public static extern bool getFullSerialNumber(StringBuilder fullSN, UInt32 fullSNSize);
 
         /// <summary>
+        /// Dump the software components loaded in the terminal (name, version, type and CRC) into a local file.
+        /// </summary>
+        /// <param name="fileName">Name of the local file that receives the components list, eg. "Running.lst".</param>
+        /// <returns>TRUE if success else return FALSE</returns>
+        [DllImport("PCLService.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        public static extern bool getTerminalComponents(string fileName);
+
+        /// <summary>
+        /// Get the SPM/CI component version of the terminal.
+        /// </summary>
+        /// <param name="version">Buffer that receives the version.</param>
+        /// <param name="versionSize">Size of the version buffer.</param>
+        /// <returns>TRUE if success else return FALSE</returns>
+        [DllImport("PCLService.dll", CallingConvention = CallingConvention.Cdecl)]
+        public static extern bool getSPMCIVersion(byte[] version, int versionSize);
+
+        /// <summary>
+        /// Read a cached terminal information block. Only the id 0x60010004 is supported by the library.
+        /// </summary>
+        /// <param name="infoId">Identifier of the information block, 0x60010004.</param>
+        /// <param name="info">Buffer that receives the information (at least 4 bytes).</param>
+        /// <param name="infoSize">Size of the info buffer.</param>
+        /// <returns>TRUE if success else return FALSE</returns>
+        [DllImport("PCLService.dll", CallingConvention = CallingConvention.Cdecl)]
+        public static extern bool getLastInfo(uint infoId, byte[] info, int infoSize);
+
+        /// <summary>
         /// The USB_COMPANION_INFO structure provides information about a USB companion.
         /// </summary>
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]

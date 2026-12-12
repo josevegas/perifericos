@@ -76,8 +76,10 @@ Compila `Host\SmartOne.Perifericos.Host.csproj` en Release x64 y ejecuta
 | `/api/v1/pinpad/cobrar`             | Cobrar en el pinpad               | Obligatorio       |
 | `/api/v1/pinpad/probar`             | Probar eco PCL sin cobrar         | No se usa         |
 | `/api/v1/pinpad/parametros`         | Leer la configuración TMS del pinpad | No se usa      |
+| `/api/v1/pinpad/componentes`        | Inventario de software del terminal | No se usa       |
 | `/api/v1/pinpad/actualizar-tms`     | Pedir al pinpad una descarga TMS  | No se usa         |
 | `/api/v1/pinpad/inicializar`        | Inicializar el terminal (operación 38) | No se usa    |
+| `/api/v1/pinpad/cierre`             | Cerrar el lote del terminal (operación 15) | No se usa |
 | `/api/v1/impresion/comprobante`     | Imprimir comprobante o anulación  | Obligatorio       |
 | `/api/v1/impresion/gaveta`          | Abrir la gaveta de dinero         | No se usa         |
 | `/api/v1/impresion/estado`          | Diagnóstico de la impresora       | No se usa         |
@@ -93,6 +95,40 @@ si el equipo no responde, incluye `mensaje_error`.
 Las rutas inexistentes responden `404` y cualquier método distinto de `POST`
 responde `405`, en ese orden: primero se valida el origen local, después el
 token, después el método y por último la ruta.
+
+#### Orden de arranque
+
+El host abre el puerto **antes** de parear el PCL. La sesión con el terminal
+puede tardar más de un minuto y `Instalar.ps1` sólo espera 40 segundos: si se
+pareaba primero, la instalación reportaba `[FALLO] El host no escucha en el
+puerto 5005 después de 40 segundos` aunque el servicio estuviera sano. Ahora
+el 5005 queda escuchando en pocos segundos y el pareo sigue en paralelo; las
+rutas del pinpad (`cobrar`, `anular`, `probar`, `parametros`, `actualizar-tms`,
+`inicializar`, `cierre`) esperan a que termine, mientras que impresión y estado responden
+de inmediato.
+
+#### Entrega de la respuesta al servidor (bridge)
+
+Cuando el host trabaja como agente saliente del servidor remoto, cada orden
+terminada se responde a `POST …/agente/respuesta`. La entrega se registra en
+`bridge.log`, junto al ejecutable, y se reintenta hasta tres veces con espera
+creciente. Sólo se abandona ante un `4xx` —que no se arregla repitiendo— o al
+agotar los intentos; un `5xx`, un `408`, un `429` o la falta de respuesta sí se
+reintentan, porque reenviar una respuesta ya aceptada es inofensivo: el servidor
+la ignora si la orden está completada.
+
+Los tiempos de espera se imponen con `ConPlazo` y `Abort()`: `HttpWebRequest`
+ignora `Timeout` y `ReadWriteTimeout` en los métodos `…Async()`, así que sin ese
+plazo una lectura colgada bloqueaba el agente sin dejar rastro.
+
+Un `500` al responder casi siempre es un carácter de control en el texto. El
+voucher del PCL termina la etiqueta `DF FF 04` con un `NUL` (`… 0A 00`), y
+PostgreSQL rechaza `\u0000` en una columna `jsonb` con `secuencia de escape
+Unicode no soportado`: la venta quedaba aprobada en el terminal pero el servidor
+nunca recibía el acuse. Por eso el módulo limpia el texto del equipo
+(`LimpiarTexto`) y el backend lo vuelve a limpiar antes de guardarlo. Si vuelve
+a aparecer, `bridge.log` lo dice: `RESPUESTA … abandonada: … con caracteres de
+control escapados`.
 
 #### Arranque en la caja
 
@@ -317,6 +353,39 @@ puede devolver `doTransactionEx=False` en ese lapso; el enlace se recupera solo
 (verificado con `/probar` a los 20 s). Ni la serie ni los parámetros TMS
 cambiaron después de la prueba.
 
+##### Cierre de lote (`POST /api/v1/pinpad/cierre`)
+
+Ejecuta la operación `15` (`DC 01 0F`): vacía el lote del terminal y lo reporta
+a Niubiz. No lleva monto ni referencia, así que el cuerpo puede ir vacío
+(`Content-Length: 0` o `{}`).
+
+Es una **escritura irreversible sobre el lote**: una vez cerrado, las ventas de
+ese lote ya no se pueden anular en el equipo —`POST /api/v1/pinpad/anular` las
+rechaza— y la devolución hay que gestionarla con Niubiz. Por eso corresponde al
+cierre del día, después de resolver las anulaciones pendientes, y no a una
+operación de venta.
+
+```json
+{
+  "aprobado": true,
+  "estado_resultado": 0,
+  "mensaje_equipo": "<texto que devuelve el equipo>",
+  "codigo_respuesta": null,
+  "operacion": 15,
+  "respuesta_recibida": true
+}
+```
+
+Igual que la inicialización, esta operación no trae voucher ni `DF FF 2F`:
+`codigo_respuesta` viene nulo y el veredicto es `estado_resultado` (`0` = el
+lote quedó cerrado). Si el canal PCL no está arriba, `aprobado` es `false` y el
+motivo llega en `mensaje_error`; si hay un cobro en curso responde con el
+mensaje de que ya hay una operación en curso y no cierra nada.
+
+El cierre también está disponible como orden del bridge (`"operacion":
+"cierre"`, con `"cuadre"` como alias) para cuando el backend corre remoto y no
+puede llegar al `127.0.0.1:5005` de la caja.
+
 ##### Configuración TMS del terminal (`POST /api/v1/pinpad/parametros`)
 
 Es de **sólo lectura**: no cambia parámetros ni dispara descargas. Devuelve lo
@@ -360,6 +429,48 @@ el terminal no hizo la descarga: el enlace siguió vivo, el eco respondió norma
 y el equipo no se reinició. Con `tms_direccion` en `0.0.0.0` el terminal no
 tiene un servidor TMS propio al que ir, de modo que la actualización hay que
 lanzarla desde el menú del propio equipo o esperar a que Niubiz la empuje.
+
+##### Inventario de software del terminal (`POST /api/v1/pinpad/componentes`)
+
+Es de **sólo lectura** y responde qué programas tiene cargados el equipo: la
+aplicación de pago, las librerías de esquema y las del sistema, cada una con su
+identificador, nombre, tipo y CRC.
+
+```json
+{
+  "conectado": true,
+  "version_spmci": "0523",
+  "ok": true,
+  "total": 263,
+  "por_tipo": { "P3L": 154, "P3P": 55, "P3A": 38, "P3S": 7, "P3O": 5, "P3T": 2, "P3K": 1, "AGN": 1 },
+  "aplicacion": { "codigo": "8137000523", "nombre": "", "tipo": "AGN", "crc": "f000" },
+  "componentes": [
+    { "codigo": "8137000523", "nombre": "", "tipo": "AGN", "crc": "f000" },
+    { "codigo": "8460100525", "nombre": "SPMCIWR", "tipo": "P3A", "crc": "7116" },
+    { "codigo": "9990044626052335", "nombre": "LIBSPMCI", "tipo": "P3L", "crc": "da32" }
+  ],
+  "leido_en": "2026-11-10T12:30:05.452-05:00"
+}
+```
+
+Origen: `getTerminalComponents` y `getSPMCIVersion` de `PCLService.dll`.
+`getTerminalComponents` **no devuelve** los datos: los escribe en un fichero del
+directorio de trabajo del proceso, así que el servicio le pasa una ruta absoluta
+bajo el temporal y la borra al terminar. El formato de cada línea es
+`CODIGO[_NOMBRE].TIPO;CRC`, y `codigo` es el identificador de Ingenico, no una
+versión legible.
+
+Devuelve `503` (no `500`) cuando `ok` es `false`: el equipo sigue sano, lo que
+no está listo es el canal — desconectado u ocupado con un cobro, y en ese caso
+el campo `error` lo explica.
+
+Esto **no son las tablas del terminal**. Es la lista de programas; los
+parámetros de pago (comercio, AIDs, llaves, lote, medios habilitados) viven en
+las tablas de la aplicación de pago y PCL no las expone: se consultan en el menú
+`TABLES` del propio equipo o llegan en un reporte TMS de Niubiz. Por eso este
+endpoint sirve para saber que un equipo **tiene** las librerías de un esquema
+(`LIBPAYWAVE`, `LIBQUICKPASS`, `LIBJCB`…), no para saber si el comercio tiene el
+medio habilitado.
 
 #### Impresión de comprobante (HTTP)
 
@@ -591,7 +702,9 @@ constancia de anulación entra por esa misma ruta con `documento` y `anulacion`
 en lugar de `venta`, y con su propia clave derivada del `venta_id`.
 Para una prueba no monetaria, FastAPI expone `POST /api/v1/pinpad/probar`,
 protegido con autenticación y `VEN.VER`; `comunicacion_ok: true` confirma que el
-eco PCL recibió respuesta del equipo.
+eco PCL recibió respuesta del equipo. Para el corte del día, el host expone
+`POST /api/v1/pinpad/cierre` (operación 15): cierra el lote en el terminal y el
+veredicto hay que leerlo en `estado_resultado`, no en `codigo_respuesta`.
 
 Mantén las DLL nativas PCL junto al ejecutable. Si el proceso se reinicia,
 las claves de idempotencia en memoria se pierden; antes de repetir un cobro

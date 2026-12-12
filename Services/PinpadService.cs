@@ -251,6 +251,171 @@ namespace PuntoVenta.Services
         }
 
         /// <summary>
+        /// Inventario de software cargado en el terminal: cada componente con su
+        /// identificador, nombre, tipo y CRC, más la versión del SPM/CI.
+        /// </summary>
+        /// <remarks>
+        /// Es de SÓLO LECTURA, pero tiene una particularidad que manda el diseño:
+        /// <c>getTerminalComponents</c> NO devuelve los datos, los ESCRIBE en el
+        /// directorio de trabajo del proceso. Corriendo como tarea programada ese
+        /// directorio es <c>C:\Windows\System32</c>, así que se pasa una ruta
+        /// absoluta bajo el temporal y el fichero se borra al terminar.
+        ///
+        /// Lo que devuelve es la lista de PROGRAMAS: sirve para saber qué versión
+        /// de la aplicación de pago y qué librerías de esquema tiene el equipo,
+        /// no para saber qué medios de pago tiene habilitados el comercio. Los
+        /// parámetros (AIDs, llaves, lote, billeteras) viven en las tablas de la
+        /// aplicación y PCL no las expone por ninguna vía.
+        /// </remarks>
+        public Dictionary<string, object> ConsultarComponentes()
+        {
+            var datos = new Dictionary<string, object>();
+            datos["conectado"] = EstaConectado();
+
+            string versionSpmci = LeerVersionSpmci();
+            if (versionSpmci != null) datos["version_spmci"] = versionSpmci;
+
+            if (!CandadoOperacion.Wait(0))
+            {
+                datos["ok"] = false;
+                datos["error"] = "Hay una operación en curso en el pinpad; reintente cuando termine.";
+                return datos;
+            }
+
+            string ruta = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "pcl-componentes-" + Guid.NewGuid().ToString("N") + ".lst");
+
+            try
+            {
+                bool ok = PCLdll.getTerminalComponents(ruta);
+                datos["ok"] = ok;
+
+                if (!ok)
+                {
+                    datos["error"] = "El equipo no devolvió su lista de componentes.";
+                    Log("COMPONENTES getTerminalComponents=false");
+                    return datos;
+                }
+
+                if (!System.IO.File.Exists(ruta))
+                {
+                    datos["ok"] = false;
+                    datos["error"] = "El equipo respondió pero no generó la lista de componentes.";
+                    Log("COMPONENTES sin fichero en " + ruta);
+                    return datos;
+                }
+
+                var componentes = new List<Dictionary<string, object>>();
+                var porTipo = new Dictionary<string, object>();
+                Dictionary<string, object> aplicacion = null;
+
+                foreach (string linea in System.IO.File.ReadAllLines(ruta, Latin1))
+                {
+                    Dictionary<string, object> componente = ParsearComponente(linea);
+                    if (componente == null) continue;
+
+                    componentes.Add(componente);
+
+                    string tipo = (string)componente["tipo"];
+                    porTipo[tipo] = porTipo.ContainsKey(tipo) ? (int)porTipo[tipo] + 1 : 1;
+
+                    // El .AGN es la aplicación de pago (la de Niubiz): es el dato
+                    // que se pide al abrir un ticket de soporte.
+                    if (aplicacion == null && string.Equals(tipo, "AGN", StringComparison.Ordinal))
+                        aplicacion = componente;
+                }
+
+                datos["total"] = componentes.Count;
+                datos["por_tipo"] = porTipo;
+                datos["aplicacion"] = aplicacion;
+                datos["componentes"] = componentes;
+                datos["leido_en"] = DateTimeOffset.Now.ToString("o");
+
+                Log("COMPONENTES ok=true total=" + componentes.Count
+                    + " app=" + (aplicacion == null ? "?" : aplicacion["codigo"] + "/" + aplicacion["nombre"]));
+            }
+            catch (Exception ex)
+            {
+                datos["ok"] = false;
+                datos["error"] = ex.Message;
+                Log("COMPONENTES ERROR " + ex.Message);
+            }
+            finally
+            {
+                CandadoOperacion.Release();
+                try { System.IO.File.Delete(ruta); } catch { }
+            }
+
+            return datos;
+        }
+
+        /// <summary>Versión del SPM/CI tal como la reporta el equipo (4 caracteres ASCII).</summary>
+        private static string LeerVersionSpmci()
+        {
+            try
+            {
+                var version = new byte[4];
+                if (!PCLdll.getSPMCIVersion(version, version.Length)) return null;
+
+                string texto = Latin1.GetString(version).Trim('\0', ' ');
+                return texto.Length == 0 ? null : texto;
+            }
+            catch (Exception ex)
+            {
+                Log("getSPMCIVersion ERROR " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Una línea de <c>Running.lst</c>, que viene como
+        /// <c>CODIGO[_NOMBRE].TIPO;CRC</c>. Devuelve <c>null</c> si la línea no
+        /// tiene esa forma, para no inventar campos que el equipo no mandó.
+        /// </summary>
+        private static Dictionary<string, object> ParsearComponente(string linea)
+        {
+            if (string.IsNullOrWhiteSpace(linea)) return null;
+
+            string texto = linea.Trim();
+            string crc = string.Empty;
+
+            int puntoYcoma = texto.LastIndexOf(';');
+            if (puntoYcoma >= 0)
+            {
+                crc = texto.Substring(puntoYcoma + 1).Trim();
+                texto = texto.Substring(0, puntoYcoma).Trim();
+            }
+
+            string tipo = string.Empty;
+            int punto = texto.LastIndexOf('.');
+            if (punto > 0)
+            {
+                tipo = texto.Substring(punto + 1).Trim();
+                texto = texto.Substring(0, punto);
+            }
+
+            string codigo = texto;
+            string nombre = string.Empty;
+            int guion = texto.IndexOf('_');
+            if (guion > 0)
+            {
+                codigo = texto.Substring(0, guion);
+                nombre = texto.Substring(guion + 1);
+            }
+
+            if (codigo.Length == 0) return null;
+
+            return new Dictionary<string, object>
+            {
+                { "codigo", codigo },
+                { "nombre", nombre },
+                { "tipo", tipo },
+                { "crc", crc },
+            };
+        }
+
+        /// <summary>
         /// Lanza una actualización Telium: el terminal vuelve a bajar aplicación y
         /// parámetros desde su TMS.
         /// </summary>
@@ -536,9 +701,26 @@ namespace PuntoVenta.Services
                 OperacionInicializar, null, null, EsperaCobro).ConfigureAwait(false);
         }
 
-        /// <summary>Cierre de lote del terminal.</summary>
-        public Task<CobroTarjetaResultado> CierreAsync() =>
-            ConEspera(OperacionCierre, null, null, EsperaCobro);
+        /// <summary>
+        /// Cierre de lote del terminal (operación 15).
+        ///
+        /// Vacía el lote y lo reporta: a partir de ahí las ventas de ese lote ya
+        /// no se pueden anular en el equipo y la devolución hay que gestionarla
+        /// con Niubiz. Por eso se invoca al cerrar el día, no durante la venta.
+        /// </summary>
+        public async Task<CobroTarjetaResultado> CierreAsync()
+        {
+            if (!EstaConectado() && !Conectar())
+            {
+                return new CobroTarjetaResultado
+                {
+                    MensajeError = "No se pudo establecer el canal PCL con el pinpad.",
+                };
+            }
+
+            return await ConEspera(
+                OperacionCierre, null, null, EsperaCobro).ConfigureAwait(false);
+        }
 
         private CobroTarjetaResultado EjecutarOperacion(
             long operacion, decimal? monto, string referenciaAnular = null)
@@ -620,9 +802,11 @@ namespace PuntoVenta.Services
             XElement voucherCliente = tlvRespuesta.GetTLVElement(raiz, TagVoucherCliente);
 
             if (voucherComercio != null)
-                resultado.VoucherComercio = tlvRespuesta.GetTLVValueAscii(voucherComercio);
+                resultado.VoucherComercio =
+                    LimpiarTexto(tlvRespuesta.GetTLVValueAscii(voucherComercio));
             if (voucherCliente != null)
-                resultado.VoucherCliente = tlvRespuesta.GetTLVValueAscii(voucherCliente);
+                resultado.VoucherCliente =
+                    LimpiarTexto(tlvRespuesta.GetTLVValueAscii(voucherCliente));
 
             // El equipo SIEMPRE dice por qué: código ("00" aprobado, "05" denegada
             // por el banco…) y texto. Sin esto el cajero solo veía "no se realizó"
@@ -659,12 +843,35 @@ namespace PuntoVenta.Services
             return resultado;
         }
 
+        /// <summary>
+        /// El equipo cierra cada campo de texto con un NUL (00) — se ve al final
+        /// del voucher en el log: "...0A 00". Ese carácter viaja en el JSON como
+        /// \u0000, y PostgreSQL lo rechaza en una columna jsonb ("secuencia de
+        /// escape Unicode no soportado"): la respuesta del Pinpad se perdía con
+        /// un 500 en el remoto aunque el cobro ya estuviera aprobado. Se retira
+        /// aquí, en el único punto por donde pasan todos los textos del equipo.
+        /// </summary>
+        private static string LimpiarTexto(string valor)
+        {
+            if (string.IsNullOrEmpty(valor)) return valor;
+
+            var limpio = new StringBuilder(valor.Length);
+            foreach (char caracter in valor)
+            {
+                if (caracter == '\0') continue;
+                if (char.IsControl(caracter) &&
+                    caracter != '\n' && caracter != '\r' && caracter != '\t') continue;
+                limpio.Append(caracter);
+            }
+            return limpio.ToString();
+        }
+
         /// <summary>Valor de un tag como texto, o null si no vino.</summary>
         private static string LeerTexto(TLVClass tlv, XElement raiz, long tag)
         {
             XElement elemento = tlv.GetTLVElement(raiz, tag);
             if (elemento == null) return null;
-            string valor = tlv.GetTLVValueAscii(elemento);
+            string valor = LimpiarTexto(tlv.GetTLVValueAscii(elemento));
             return string.IsNullOrWhiteSpace(valor) ? null : valor.Trim();
         }
 
