@@ -117,6 +117,14 @@ agotar los intentos; un `5xx`, un `408`, un `429` o la falta de respuesta sí se
 reintentan, porque reenviar una respuesta ya aceptada es inofensivo: el servidor
 la ignora si la orden está completada.
 
+La orden `cierre_lote` también se ejecuta por el agente y lleva la clave de
+idempotencia junto con el identificador del turno. Ejecuta la misma operación
+PCL 15 que `/api/v1/pinpad/cierre`; el host conserva el resultado para que un
+reintento con la misma clave no vuelva a cerrar el lote. El protocolo PCL
+disponible sólo confirma el resultado: no entrega el voucher oficial ni los
+totales del lote. La API puede imprimir un reporte POS informativo, pero no debe
+presentarlo como conciliación bancaria.
+
 Los tiempos de espera se imponen con `ConPlazo` y `Abort()`: `HttpWebRequest`
 ignora `Timeout` y `ReadWriteTimeout` en los métodos `…Async()`, así que sin ese
 plazo una lectura colgada bloqueaba el agente sin dejar rastro.
